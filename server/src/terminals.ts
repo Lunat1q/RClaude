@@ -15,6 +15,8 @@ export interface CreateTerminalOptions {
   continueLast?: boolean;
   permissionMode?: string;
   model?: string;
+  /** Typed into the terminal once its startup output settles (e.g. "/feedback" for a resumed Claude). */
+  input?: string;
   cols?: number;
   rows?: number;
 }
@@ -38,6 +40,18 @@ type ServerMessage =
   | { type: "exit"; code: number | null }
   | { type: "info"; terminal: TerminalInfo };
 
+function plainText(raw: string): string {
+  return (
+    raw
+      // TUIs draw spaces as cursor-forward moves; keep them as spaces.
+      // eslint-disable-next-line no-control-regex
+      .replace(/\x1b\[(\d*)C/g, (_m, n: string) => " ".repeat(Math.min(Number(n || 1), 500)))
+      // eslint-disable-next-line no-control-regex
+      .replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g, "")
+      .replace(/\r(?!\n)/g, "\n")
+  );
+}
+
 class Terminal {
   readonly id = crypto.randomUUID();
   readonly createdAt = Date.now();
@@ -48,6 +62,7 @@ class Terminal {
   private bufferedBytes = 0;
   private readonly clients = new Set<WebSocket>();
   private readonly proc: pty.IPty;
+  private onUserEnter?: () => void;
 
   constructor(
     readonly kind: TerminalKind,
@@ -60,6 +75,7 @@ class Terminal {
     cols: number,
     rows: number,
     private readonly onExit: (t: Terminal) => void,
+    input?: string,
   ) {
     this.proc = pty.spawn(file, args, {
       name: "xterm-256color",
@@ -79,6 +95,41 @@ class Terminal {
       this.broadcast({ type: "exit", code: exitCode });
       this.onExit(this);
     });
+    if (input) this.typeWhenReady(input);
+  }
+
+  /**
+   * Types `text` + Enter once startup output has been quiet for 1s (TUI ready), or after 15s. Never answers the
+   * folder-trust prompt for the user: while it's showing, waits for the user's own Enter, then tries again.
+   */
+  private typeWhenReady(text: string): void {
+    let screen = "";
+    let blocked = false;
+    let quiet: ReturnType<typeof setTimeout> | undefined;
+    const attempt = () => {
+      clearTimeout(quiet);
+      if (blocked) return;
+      if (/trust this folder/i.test(plainText(screen))) {
+        blocked = true;
+        this.onUserEnter = () => {
+          this.onUserEnter = undefined;
+          blocked = false;
+          screen = "";
+        };
+        return;
+      }
+      sub.dispose();
+      clearTimeout(cap);
+      this.write(text);
+      // Separate write so the TUI sees Enter as a keypress, not part of a paste.
+      setTimeout(() => this.write("\r"), 300);
+    };
+    const sub = this.proc.onData((data) => {
+      screen += data;
+      clearTimeout(quiet);
+      quiet = setTimeout(attempt, 1000);
+    });
+    const cap = setTimeout(attempt, 15_000);
   }
 
   private append(data: string): void {
@@ -122,8 +173,10 @@ class Terminal {
         return;
       }
       if (this.exited) return;
-      if (msg.type === "input" && typeof msg.data === "string") this.write(msg.data);
-      else if (msg.type === "resize") this.resize(Number(msg.cols), Number(msg.rows));
+      if (msg.type === "input" && typeof msg.data === "string") {
+        this.write(msg.data);
+        if (msg.data.includes("\r")) this.onUserEnter?.();
+      } else if (msg.type === "resize") this.resize(Number(msg.cols), Number(msg.rows));
     });
     ws.on("close", () => this.clients.delete(ws));
   }
@@ -143,15 +196,7 @@ class Terminal {
 
   /** Plain-text tail of the output with ANSI escapes stripped (for API/MCP reads). */
   tail(maxChars: number): string {
-    const text = this.chunks
-      .join("")
-      // TUIs draw spaces as cursor-forward moves; keep them as spaces.
-      // eslint-disable-next-line no-control-regex
-      .replace(/\x1b\[(\d*)C/g, (_m, n: string) => " ".repeat(Math.min(Number(n || 1), 500)))
-      // eslint-disable-next-line no-control-regex
-      .replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g, "")
-      .replace(/\r(?!\n)/g, "\n");
-    return text.slice(-maxChars);
+    return plainText(this.chunks.join("")).slice(-maxChars);
   }
 
   kill(): void {
@@ -200,7 +245,7 @@ class TerminalManager {
       file = "ssh";
       localCwd = config.dataDir;
     }
-    const t = new Terminal(opts.kind, opts.cwd, localCwd, claudeSessionId, title, file, args, cols, rows, () => {});
+    const t = new Terminal(opts.kind, opts.cwd, localCwd, claudeSessionId, title, file, args, cols, rows, () => {}, opts.input);
     this.terminals.set(t.id, t);
     return t.info();
   }

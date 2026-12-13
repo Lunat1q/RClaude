@@ -437,6 +437,7 @@ export function apiRouter(): Router {
         continueLast: !!b.continue,
         permissionMode: str(b.permissionMode),
         model: str(b.model),
+        input: str(b.input),
         cols: b.cols ? intParam(b.cols, 120, 1000) : undefined,
         rows: b.rows ? intParam(b.rows, 36, 500) : undefined,
       });

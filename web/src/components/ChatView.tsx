@@ -295,6 +295,8 @@ export function ChatView({ sessionId, onChanged }: { sessionId: string; onChange
     const text = input.trim();
     if (!text) return;
     setError("");
+    // The SDK has no /feedback; Claude Code's interactive form does, with the transcript attached.
+    if (/^\/(feedback|bug)\b/.test(text)) return openInTerminal(text);
     try {
       const wasLive = !!esRef.current;
       const info = await api<ChatInfo>(`/chats/${sessionId}/messages`, {
@@ -354,9 +356,11 @@ export function ChatView({ sessionId, onChanged }: { sessionId: string; onChange
 
   const interrupt = () => api(`/chats/${sessionId}/interrupt`, { body: {} }).catch((e) => setError(e.message));
 
-  const openInTerminal = async () => {
+  const openInTerminal = async (input?: string) => {
     try {
-      const t = await api<TerminalInfo>("/terminals", { body: { kind: "claude", resume: sessionId, cwd: summary?.cwd ?? chat?.cwd } });
+      const t = await api<TerminalInfo>("/terminals", {
+        body: { kind: "claude", resume: sessionId, cwd: summary?.cwd ?? chat?.cwd, input },
+      });
       onChanged();
       navigate({ view: "terminal", id: t.id });
     } catch (e) {
@@ -426,7 +430,7 @@ export function ChatView({ sessionId, onChanged }: { sessionId: string; onChange
               Open terminal
             </a>
           ) : (
-            <button className="btn small" onClick={openInTerminal} disabled={busy}>
+            <button className="btn small" onClick={() => openInTerminal()} disabled={busy}>
               Resume in terminal
             </button>
           )}
